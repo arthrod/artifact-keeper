@@ -3,7 +3,14 @@
 #
 # Coolify: New Resource -> this Git repo, branch "deploy" -> Build Pack
 # "Docker Compose", Docker Compose Location "/docker-compose.coolify.yml".
-# Domain for service "caddy": https://artifacts.rodrigues.ai (UI + API).
+# Domains (Coolify's own proxy routes them; there is no extra proxy here):
+#   service "web":     https://artifacts.rodrigues.ai:3000  (UI; forwards /api)
+#   service "backend": optional, e.g. https://registry.rodrigues.ai:8080, only
+#                      if npm/PyPI/Docker/... should be reachable from outside.
+#   The ":port" suffix only tells Coolify which container port to route to.
+#
+# Coolify copies only this file from the repo, so nothing here bind-mounts
+# repo files: the bootstrap script and repository list are inline below.
 #
 # Before the first deploy, once per host:   docker network create ci-cache
 #
@@ -96,6 +103,8 @@ services:
 
   # Creates the remote repositories and their size caps. Runs on every
   # deploy and exits; re-running changes nothing that already exists.
+  # Script and repository list are inline because Coolify copies only this
+  # compose file from the repo (deploy/coolify/ has readable copies).
   bootstrap:
     image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
     restart: "no"
@@ -107,47 +116,60 @@ services:
       AK_URL: http://backend:8080
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       PROXY_CACHE_CAP_BYTES: ${PROXY_CACHE_CAP_BYTES:-107374182400}
-    volumes:
-      - ./deploy/coolify:/bootstrap:ro
-    entrypoint: ["/bin/sh", "/bootstrap/bootstrap.sh"]
+      REPOS_JSON: |
+        {
+          "document": {
+            "schema_version": 1,
+            "repositories": [
+              { "key": "dockerhub", "name": "Docker Hub", "format": "docker", "repo_type": "remote", "visibility": "public", "upstream_url": "https://registry-1.docker.io", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "ghcr", "name": "GitHub Container Registry", "format": "docker", "repo_type": "remote", "visibility": "public", "upstream_url": "https://ghcr.io", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "npm-remote", "name": "npm", "format": "npm", "repo_type": "remote", "visibility": "public", "upstream_url": "https://registry.npmjs.org/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "pypi-remote", "name": "PyPI", "format": "pypi", "repo_type": "remote", "visibility": "public", "upstream_url": "https://pypi.org/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "crates-remote", "name": "crates.io", "format": "cargo", "repo_type": "remote", "visibility": "public", "upstream_url": "https://index.crates.io/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "go-remote", "name": "Go modules", "format": "go", "repo_type": "remote", "visibility": "public", "upstream_url": "https://proxy.golang.org", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" },
+              { "key": "github-releases", "name": "GitHub release downloads", "format": "github", "repo_type": "remote", "visibility": "public", "upstream_url": "https://github.com", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep" }
+            ]
+          },
+          "secrets": {}
+        }
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        AK="$${AK_URL}"
+        echo "waiting for $$AK/readyz ..."
+        until curl -fsS "$$AK/readyz" >/dev/null 2>&1; do sleep 3; done
+        printf '%s' "$$REPOS_JSON" > /tmp/repos.json
+        body=$$(printf '{"username":"admin","password":"%s"}' "$$ADMIN_PASSWORD")
+        TOKEN=$$(curl -fsS -X POST "$$AK/api/v1/auth/login" -H 'Content-Type: application/json' -d "$$body" | sed -n 's/.*"access_token":"\([^"]*\)".*/\1/p')
+        [ -n "$$TOKEN" ] || { echo "login failed" >&2; exit 1; }
+        echo "applying repositories ..."
+        curl -fsS -X POST "$$AK/api/v1/admin/config/import?mode=apply" -H "Authorization: Bearer $$TOKEN" -H 'Content-Type: application/json' --data @/tmp/repos.json
+        echo
+        for key in $$(sed -n 's/.*"key": *"\([^"]*\)".*/\1/p' /tmp/repos.json); do
+          curl -fsS -X PUT "$$AK/api/v1/repositories/$$key/proxy-cache-cap" -H "Authorization: Bearer $$TOKEN" -H 'Content-Type: application/json' -d "{\"cap_bytes\":$$PROXY_CACHE_CAP_BYTES}" >/dev/null
+          echo "cap $$key = $$PROXY_CACHE_CAP_BYTES bytes"
+        done
+        echo "bootstrap done"
 
+  # UI. Coolify's proxy routes the public domain here, and the UI forwards
+  # /api calls to the backend itself.
   web:
     image: ghcr.io/artifact-keeper/artifact-keeper-web:1.12.1@sha256:909b182a79444cde10f8ff6b135668d85c84b2bcd04bbf6f188f64bb6a788c61
     restart: unless-stopped
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    expose:
+      - "3000"
     environment:
       BACKEND_URL: http://backend:8080
-
-  # Single public entry point: package/API paths go to the backend, the
-  # rest to the web UI (docker/Caddyfile, ":80" block).
-  caddy:
-    image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
-    restart: unless-stopped
-    depends_on:
-      - backend
-      - web
-    expose:
-      - "80"
-    environment:
-      SITE_ADDRESS: localhost
-    volumes:
-      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/livez || exit 1"]
-      interval: 5s
-      timeout: 20s
-      retries: 10
 
 volumes:
   postgres-data:
   artifact-storage:
   backup-storage:
   plugins-storage:
-  caddy-data:
-  caddy-config:
 
 networks:
   ci-cache:

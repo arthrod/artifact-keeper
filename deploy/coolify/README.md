@@ -14,7 +14,7 @@ artifacts of its own: every repository is a public remote.
 | `go-remote` | proxy.golang.org | `http://artifact-keeper:8080/go/go-remote` |
 | `github-releases` | github.com | `http://artifact-keeper:8080/general/github-releases/<owner>/<repo>/releases/download/<tag>/<asset>` |
 
-`bootstrap.sh` creates them from `repos.json` on every deploy (idempotent;
+The `bootstrap` service (inline in the compose file; `bootstrap.sh` and `repos.json` here are readable copies) creates them on every deploy (idempotent;
 it never deletes) and caps each at `PROXY_CACHE_CAP_BYTES` (LRU eviction).
 
 ## One-time host setup
@@ -52,7 +52,8 @@ docker info --format '{{.RegistryConfig.Mirrors}}'
 ## Coolify
 
 * Build pack: Docker Compose, location `/docker-compose.coolify.yml`, branch `deploy`.
-* Domain for service `caddy`: `https://artifacts.rodrigues.ai` (UI and API).
-* Environment: see `.env.coolify.example` (`POSTGRES_PASSWORD`, `JWT_SECRET`,
+* Domain for service `web`: `https://artifacts.rodrigues.ai:3000` (UI; `:3000` is the container port, not public). No extra proxy: Coolify's proxy routes it.
+* Optional domain for service `backend`: `https://registry.rodrigues.ai:8080`, only if packages must be reachable from outside the server.
+* Environment: see `.env.coolify.example` (`POSTGRES_PASSWORD`, `JWT_SECRET`, `AK_WEBHOOK_SECRET_KEY`,
   `ADMIN_PASSWORD` are required). Log in to the UI as `admin`.
 * The `bootstrap` service exits after it runs; that is expected.
