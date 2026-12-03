@@ -1,0 +1,150 @@
+# Artifact Keeper on Coolify: pull-through cache for the gharp runners
+# (see arthrod/actions-runner-pool, docker-compose.coolify.yml).
+#
+# Coolify: New Resource -> this Git repo, branch "deploy" -> Build Pack
+# "Docker Compose", Docker Compose Location "/docker-compose.coolify.yml".
+# Domain for service "caddy": https://artifacts.rodrigues.ai (UI + API).
+#
+# Before the first deploy, once per host:   docker network create ci-cache
+#
+# How the runners use it:
+#   * Job containers join the "ci-cache" network and reach the backend at
+#     http://artifact-keeper:8080 (npm, PyPI, Go, crates, GitHub releases).
+#   * The host Docker daemon (which runs every `docker pull` a job makes,
+#     since runners share the host socket) uses http://127.0.0.1:5050 as
+#     its Docker Hub registry mirror. See docs in deploy/coolify/README.md.
+#
+# Scanners, OpenSearch and Dependency-Track from the full docker-compose.yml
+# are left out: this instance is only a cache.
+
+services:
+  postgres:
+    image: docker.io/library/postgres:18.7-alpine3.24@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: registry
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: artifact_registry
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U registry -d artifact_registry"]
+      interval: 5s
+      timeout: 20s
+      retries: 10
+
+  backend:
+    image: ghcr.io/artifact-keeper/artifact-keeper-backend:1.12.4@sha256:9493103987daf677520bc44cf9d32a0d70df2314745f9cf444cf2d7a5d2339ca
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://registry:${POSTGRES_PASSWORD}@postgres:5432/artifact_registry?sslmode=disable
+      STORAGE_PATH: /data/storage
+      BACKUP_PATH: /data/backups
+      PLUGINS_DIR: /data/plugins
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET (openssl rand -base64 48)}
+      # Applied only when the admin account is first created. Letters and
+      # digits only (the bootstrap script sends it inside JSON).
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD (openssl rand -hex 24)}
+      ENVIRONMENT: production
+      CORS_ORIGINS: ${CORS_ORIGINS:-https://artifacts.rodrigues.ai}
+      RUST_LOG: ${RUST_LOG:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-text}
+      # Anonymous read for the public cache repos (runners use no token).
+      AK_GUEST_ACCESS_ENABLED: "true"
+      # `/v2/<image>` with no repo key falls through to the Docker Hub
+      # remote: this is what dockerd's registry-mirrors sends.
+      AK_DEFAULT_DOCKER_MIRROR_REPO: dockerhub
+      # Serve the cached copy for up to a day if an upstream is down.
+      PROXY_STALE_IF_ERROR_GRACE_SECS: ${PROXY_STALE_IF_ERROR_GRACE_SECS:-86400}
+      # Runner jobs on this host share one source address range; trust them
+      # so parallel jobs don't trip the rate limiter.
+      RATE_LIMIT_TRUSTED_CIDRS: ${RATE_LIMIT_TRUSTED_CIDRS:-10.0.0.0/8,172.16.0.0/12,127.0.0.0/8}
+      RATE_LIMIT_TRUSTED_PROXY_CIDRS: ${RATE_LIMIT_TRUSTED_PROXY_CIDRS:-10.0.0.0/8,172.16.0.0/12}
+      HOST: 0.0.0.0
+      PORT: 8080
+    ports:
+      # Host-local only: the Docker daemon's registry mirror. 127.0.0.0/8 is
+      # treated as an insecure registry by Docker, so plain HTTP is fine.
+      - "127.0.0.1:5050:8080"
+    volumes:
+      - artifact-storage:/data/storage
+      - backup-storage:/data/backups
+      - plugins-storage:/data/plugins
+    networks:
+      default:
+      ci-cache:
+        aliases:
+          - artifact-keeper
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/livez"]
+      interval: 5s
+      timeout: 20s
+      retries: 10
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Creates the remote repositories and their size caps. Runs on every
+  # deploy and exits; re-running changes nothing that already exists.
+  bootstrap:
+    image: docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    restart: "no"
+    exclude_from_hc: true
+    depends_on:
+      backend:
+        condition: service_healthy
+    environment:
+      AK_URL: http://backend:8080
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      PROXY_CACHE_CAP_BYTES: ${PROXY_CACHE_CAP_BYTES:-107374182400}
+    volumes:
+      - ./deploy/coolify:/bootstrap:ro
+    entrypoint: ["/bin/sh", "/bootstrap/bootstrap.sh"]
+
+  web:
+    image: ghcr.io/artifact-keeper/artifact-keeper-web:1.12.1@sha256:909b182a79444cde10f8ff6b135668d85c84b2bcd04bbf6f188f64bb6a788c61
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      BACKEND_URL: http://backend:8080
+
+  # Single public entry point: package/API paths go to the backend, the
+  # rest to the web UI (docker/Caddyfile, ":80" block).
+  caddy:
+    image: docker.io/library/caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    restart: unless-stopped
+    depends_on:
+      - backend
+      - web
+    expose:
+      - "80"
+    environment:
+      SITE_ADDRESS: localhost
+    volumes:
+      - ./docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/livez || exit 1"]
+      interval: 5s
+      timeout: 20s
+      retries: 10
+
+volumes:
+  postgres-data:
+  artifact-storage:
+  backup-storage:
+  plugins-storage:
+  caddy-data:
+  caddy-config:
+
+networks:
+  ci-cache:
+    external: true

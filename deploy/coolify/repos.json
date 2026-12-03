@@ -1,0 +1,15 @@
+{
+  "document": {
+    "schema_version": 1,
+    "repositories": [
+      {"key": "dockerhub", "name": "Docker Hub", "format": "docker", "repo_type": "remote", "visibility": "public", "upstream_url": "https://registry-1.docker.io", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "ghcr", "name": "GitHub Container Registry", "format": "docker", "repo_type": "remote", "visibility": "public", "upstream_url": "https://ghcr.io", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "npm-remote", "name": "npm", "format": "npm", "repo_type": "remote", "visibility": "public", "upstream_url": "https://registry.npmjs.org/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "pypi-remote", "name": "PyPI", "format": "pypi", "repo_type": "remote", "visibility": "public", "upstream_url": "https://pypi.org/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "crates-remote", "name": "crates.io", "format": "cargo", "repo_type": "remote", "visibility": "public", "upstream_url": "https://index.crates.io/", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "go-remote", "name": "Go modules", "format": "go", "repo_type": "remote", "visibility": "public", "upstream_url": "https://proxy.golang.org", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"},
+      {"key": "github-releases", "name": "GitHub release downloads", "format": "github", "repo_type": "remote", "visibility": "public", "upstream_url": "https://github.com", "cache_ttl_seconds": 300, "on_upstream_not_found": "keep"}
+    ]
+  },
+  "secrets": {}
+}
