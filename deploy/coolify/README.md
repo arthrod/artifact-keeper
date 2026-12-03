@@ -52,7 +52,7 @@ docker info --format '{{.RegistryConfig.Mirrors}}'
 ## Coolify
 
 * Build pack: Docker Compose, location `/docker-compose.coolify.yml`, branch `deploy`.
-* Domain for service `web`: `https://artifacts.rodrigues.ai:3000` (UI; `:3000` is the container port, not public). No extra proxy: Coolify's proxy routes it.
+* Domain for service `web`: `https://artifacts.rodrigues.ai:3000` (UI; `:3000` is the container port, not public; Coolify shows it as `https://artifacts.rodrigues.ai`). No extra proxy: Coolify's proxy routes it. Do not put the domain on `backend` without `:8080`.
 * Optional domain for service `backend`: `https://registry.rodrigues.ai:8080`, only if packages must be reachable from outside the server.
 * Environment: see `.env.coolify.example` (`POSTGRES_PASSWORD`, `JWT_SECRET`, `AK_WEBHOOK_SECRET_KEY`,
   `ADMIN_PASSWORD` are required). Log in to the UI as `admin`.
