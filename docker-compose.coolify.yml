@@ -3,11 +3,15 @@
 #
 # Coolify: New Resource -> this Git repo, branch "deploy" -> Build Pack
 # "Docker Compose", Docker Compose Location "/docker-compose.coolify.yml".
-# Domains (Coolify's own proxy routes them; there is no extra proxy here):
-#   service "web":     https://artifacts.rodrigues.ai:3000  (UI; forwards /api)
-#   service "backend": optional, e.g. https://registry.rodrigues.ai:8080, only
-#                      if npm/PyPI/Docker/... should be reachable from outside.
-#   The ":port" suffix only tells Coolify which container port to route to.
+# No public domain. Anonymous read is on (the runners use no token), so a
+# public domain would turn this into an open npm/PyPI proxy for anyone.
+#   * Runners: ci-cache network (http://artifact-keeper:8080); host dockerd:
+#     127.0.0.1:5050.
+#   * UI: 127.0.0.1:3005 on the server, reached over SSH:
+#       ssh -L 3005:127.0.0.1:3005 <server>   ->  http://localhost:3005
+#   * If you do want https://artifacts.rodrigues.ai, put it behind an
+#     identity gate first (Cloudflare Access), then set it on service "web"
+#     as https://artifacts.rodrigues.ai:3000.
 #
 # Coolify copies only this file from the repo, so nothing here bind-mounts
 # repo files: the bootstrap script and repository list are inline below.
@@ -60,7 +64,7 @@ services:
       # Coolify) stops the backend at boot.
       AK_WEBHOOK_SECRET_KEY: ${AK_WEBHOOK_SECRET_KEY:?set AK_WEBHOOK_SECRET_KEY (openssl rand -base64 32)}
       ENVIRONMENT: production
-      CORS_ORIGINS: ${CORS_ORIGINS:-https://artifacts.rodrigues.ai}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3005,https://artifacts.rodrigues.ai}
       RUST_LOG: ${RUST_LOG:-info}
       LOG_FORMAT: ${LOG_FORMAT:-text}
       # Anonymous read for the public cache repos (runners use no token).
@@ -162,6 +166,10 @@ services:
         condition: service_healthy
     expose:
       - "3000"
+    ports:
+      # Private UI access without a public domain:
+      #   ssh -L 3005:127.0.0.1:3005 <server>   then open http://localhost:3005
+      - "127.0.0.1:3005:3000"
     environment:
       BACKEND_URL: http://backend:8080
     # No wget/curl in this image; node's fetch does the probe.
