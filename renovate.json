@@ -1,0 +1,33 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Fork-only config: keeps the images pinned in the Coolify deployment (deploy branch) current. Upstream dependencies stay with upstream's Dependabot.",
+  "forkProcessing": "enabled",
+  "baseBranchPatterns": [
+    "deploy"
+  ],
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    ":dependencyDashboard"
+  ],
+  "enabledManagers": [
+    "docker-compose"
+  ],
+  "includePaths": [
+    "docker-compose.coolify.yml"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "minimumReleaseAge": "3 days",
+  "packageRules": [
+    {
+      "description": "Group the artifact-keeper backend and web images so they move together",
+      "matchPackageNames": [
+        "ghcr.io/artifact-keeper/**"
+      ],
+      "groupName": "artifact-keeper images"
+    }
+  ]
+}
