@@ -13,11 +13,9 @@
   "enabledManagers": [
     "docker-compose"
   ],
-  "docker-compose": {
-    "managerFilePatterns": [
-      "/(^|/)docker-compose\\.coolify\\.ya?ml$/"
-    ]
-  },
+  "includePaths": [
+    "docker-compose.coolify.yml"
+  ],
   "schedule": [
     "before 6am on monday"
   ],
