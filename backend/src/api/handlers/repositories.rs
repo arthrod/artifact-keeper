@@ -145,7 +145,9 @@ pub(crate) async fn require_repo_write_access(
 /// trying to write. A caller who CAN read already knows the repository
 /// exists and keeps the `403` with its reason (#3524's reasoning), as does
 /// every caller on an anonymously readable repository, where
-/// `require_visible` passes. Only ever turns one refusal into another;
+/// `require_visible` passes. "Can read" is [`require_config_visible`]: the
+/// repository record, which a repositories scope reaches too. Only ever
+/// turns one refusal into another;
 /// anything other than an authorization refusal passes through unchanged.
 pub(crate) async fn hide_write_denial_from_non_readers(
     decision: Result<()>,
@@ -155,7 +157,14 @@ pub(crate) async fn hide_write_denial_from_non_readers(
 ) -> Result<()> {
     match decision {
         Err(AppError::Authorization(reason)) => {
-            if let Err(hidden) = require_visible(repo, &Some(auth.clone()), repo_service).await {
+            // Whether the caller may know the repository exists: the
+            // repository record's visibility, which a repositories scope
+            // reaches as well as `read:artifacts` (GHSA-cq62-w9h8-9q63), so a
+            // `write:repositories` token refused a configuration change keeps
+            // its 403.
+            if let Err(hidden) =
+                require_config_visible(repo, &Some(auth.clone()), repo_service).await
+            {
                 // A lookup error (database) is returned as is, without
                 // claiming to hide anything.
                 if !matches!(hidden, AppError::NotFound(_)) {
@@ -304,11 +313,16 @@ pub(crate) async fn require_repo_action(
 /// `pub(crate)` so sibling handler modules with repository-configuration
 /// subresources (e.g. the per-repo scan/security config in `security.rs`,
 /// #2750) can apply the same gate instead of duplicating it.
+///
+/// The token's repository scope is checked first, admin or not (#3901):
+/// `require_repo_access` before the admin arm, so the gate holds even where a
+/// caller has not already checked the scope.
 pub(crate) async fn require_repo_admin(
     auth: &AuthExtension,
     repo_id: Uuid,
     permission_service: &crate::services::permission_service::PermissionService,
 ) -> Result<()> {
+    require_repo_access(auth, repo_id)?;
     if auth.is_admin {
         return Ok(());
     }
@@ -347,7 +361,9 @@ pub(crate) async fn require_repo_admin(
 /// * global admin           -> everything
 /// * any other principal    -> public repositories plus their own grants
 pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: a credential that may read neither artifacts nor
+    // repository configuration lists what an anonymous caller lists.
+    match auth.filter(|a| reads_repository_config(a)) {
         None => RepoVisibility::PublicOnly,
         Some(a) if matches!(a.allowed_repo_ids, AccessScope::Restricted(_)) => RepoVisibility::Ids(
             a.allowed_repo_ids
@@ -404,7 +420,8 @@ pub(crate) fn visibility_for_auth(auth: Option<&AuthExtension>) -> RepoVisibilit
 /// renders it with `build_member_visibility_clause_through`, keyed on the
 /// virtual being summed; this value carries the principal unchanged.
 pub(crate) fn member_read_visibility(auth: Option<&AuthExtension>) -> MemberVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: anonymous unless the credential may read artifacts.
+    match crate::api::middleware::auth::read_principal(auth) {
         None => MemberVisibility::Anonymous,
         Some(a) => MemberVisibility::Principal {
             user_id: a.user_id,
@@ -438,7 +455,20 @@ pub(crate) fn member_read_visibility(auth: Option<&AuthExtension>) -> MemberVisi
 /// So: this returns the grant half only, and [`member_passes_token_scope`]
 /// applies the scope half. Composed, they are `require_visible` exactly.
 pub(crate) fn member_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
-    match auth {
+    // GHSA-cq62-w9h8-9q63: anonymous unless the credential may read artifacts.
+    grant_visibility_of(crate::api::middleware::auth::read_principal(auth))
+}
+
+/// [`member_grant_visibility`] for a read of virtual MEMBERSHIP (which member
+/// repositories a virtual has: configuration, not contents), so a
+/// repositories scope reaches it as well as `read:artifacts`, as
+/// [`require_config_visible`] decides for the virtual itself.
+pub(crate) fn member_config_grant_visibility(auth: Option<&AuthExtension>) -> RepoVisibility {
+    grant_visibility_of(auth.filter(|a| reads_repository_config(a)))
+}
+
+fn grant_visibility_of(principal: Option<&AuthExtension>) -> RepoVisibility {
+    match principal {
         None => RepoVisibility::PublicOnly,
         Some(a) if a.is_admin => RepoVisibility::All,
         Some(a) => RepoVisibility::User(a.user_id),
@@ -571,55 +601,165 @@ pub(crate) const REPOSITORY_NOT_FOUND: &str = "Repository not found";
 ///
 /// Exposed as `pub(crate)` so leaky-read sub-resource handlers in sibling
 /// modules (labels list, security read) can reuse the canonical visibility gate.
+///
+/// # The token's read scope (GHSA-cq62-w9h8-9q63)
+///
+/// A credential that may not read artifacts (neither `read:artifacts` nor
+/// `write:artifacts` among its scopes) is decided here as an anonymous
+/// caller: see
+/// [`read_principal`](crate::api::middleware::auth::read_principal). The
+/// decision itself is the pure [`read_baseline`].
 pub(crate) async fn require_visible(
     repo: &crate::models::repository::Repository,
     auth: &Option<AuthExtension>,
     repo_service: &RepositoryService,
 ) -> Result<()> {
-    if repo.visibility.allows_anonymous_read() {
-        return Ok(());
+    let reads = auth.as_ref().is_some_and(AuthExtension::reads_artifacts);
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// [`require_visible`] for the routes that read or administer a repository's
+/// own CONFIGURATION rather than its artifacts: the repository record and its
+/// settings, virtual membership, routing rules, the release link, the
+/// proxy-cache cap, labels, the Remote MCP catalog and the cache seed jobs.
+/// Their documented scope (docs/mcp-registry.md, docs/cache-seed.md) is
+/// `read:repositories` / `write:repositories`, so a credential holding a
+/// repositories scope reads past the anonymous baseline here even without
+/// `read:artifacts`. Never use it in front of artifact bytes, paths or
+/// artifact listings.
+pub(crate) async fn require_config_visible(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+) -> Result<()> {
+    let reads = auth.as_ref().is_some_and(reads_repository_config);
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// The credential may read a repository's configuration: `read:artifacts`,
+/// or either repositories scope. Sessions pass (no scope ceiling).
+pub(crate) fn reads_repository_config(auth: &AuthExtension) -> bool {
+    auth.reads_artifacts()
+        || auth.has_scope("read:repositories")
+        || auth.has_scope("write:repositories")
+}
+
+/// [`require_visible`] for a route whose own action scope stands in for
+/// `read:artifacts`: the scope is the documented credential for the action
+/// (`promote:artifacts` on the rejection that is the other half of a
+/// promotion), so a token holding it is decided as a reader. The action's own
+/// capability check still follows.
+pub(crate) async fn require_visible_for_action(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    action_scope: &str,
+) -> Result<()> {
+    let reads = auth
+        .as_ref()
+        .is_some_and(|a| a.reads_artifacts() || a.has_scope(action_scope));
+    require_visible_with(repo, auth, repo_service, reads).await
+}
+
+/// What a READ of a repository needs before any database lookup
+/// (GHSA-cq62-w9h8-9q63). Mirrored, case for case, by the Lean model
+/// `formal/ArtifactKeeper/Auth/ReadBaseline.lean`, whose oracle vectors
+/// `read_baseline_matches_the_lean_vectors` replays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadBaseline {
+    /// Readable.
+    Allow,
+    /// Refused with the existence-hiding 404.
+    Hidden,
+    /// Readable when the caller holds a grant carrying `read`.
+    IfGranted,
+    /// Readable when an anonymous read rule (#1849) admits the request.
+    IfAnonymousRule,
+}
+
+/// The facts about an authenticated caller that [`read_baseline`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReadCaller {
+    /// The credential's scopes allow this read (`read:artifacts`, or for
+    /// [`require_config_visible`] a repositories scope). Sessions always do.
+    pub reads: bool,
+    /// The repository is inside the token's repository restriction.
+    pub in_scope: bool,
+    /// Global administrator.
+    pub is_admin: bool,
+}
+
+/// The read decision of [`require_visible`], without the lookups.
+///
+/// `public OR (reads AND in_scope AND (internal OR is_admin OR grants))`,
+/// and a caller that may not read is the anonymous caller, whose only way
+/// past a non-public repository is an anonymous read rule.
+pub(crate) fn read_baseline(
+    caller: Option<ReadCaller>,
+    visibility: crate::models::repository::RepositoryVisibility,
+) -> ReadBaseline {
+    if visibility.allows_anonymous_read() {
+        return ReadBaseline::Allow;
     }
+    match caller {
+        Some(c) if c.reads => {
+            // Repository-scoped API tokens must still allow this repo. This
+            // sits before the `internal` arm: an anonymous caller is refused
+            // an internal repository outright, so a repository-scoped token
+            // has no credential-free baseline to have fallen below.
+            if !c.in_scope {
+                ReadBaseline::Hidden
+            } else if visibility.allows_authenticated_read() || c.is_admin {
+                // `internal` is readable by any principal that may read, with
+                // no grant: the one respect in which it differs from `private`.
+                ReadBaseline::Allow
+            } else {
+                ReadBaseline::IfGranted
+            }
+        }
+        // Anonymous, or a credential whose scopes do not allow the read.
+        _ => ReadBaseline::IfAnonymousRule,
+    }
+}
+
+async fn require_visible_with(
+    repo: &crate::models::repository::Repository,
+    auth: &Option<AuthExtension>,
+    repo_service: &RepositoryService,
+    reads: bool,
+) -> Result<()> {
     // #4498: the SAME body `RepositoryService::get_by_key` answers for a key
     // that names no repository. Naming the key here made the two 404s
     // distinguishable, so a caller who may not read a repository could still
     // learn that it exists.
     let not_found = || AppError::NotFound(REPOSITORY_NOT_FOUND.to_string());
-    match auth {
-        Some(a) => {
-            // Repository-scoped API tokens must still allow this repo.
-            if !a.can_access_repo(repo.id) {
-                return Err(not_found());
-            }
-            // An `internal` repository is readable by any resolved principal
-            // with no grant at all -- the one respect in which it differs from
-            // `private`. This sits AFTER the token-scope check above, not
-            // before it like the anonymous arm: an anonymous caller is refused
-            // an internal repository outright, so a repository-scoped token has
-            // no credential-free baseline to have fallen below and the ceiling
-            // must keep confining it. A scoped token still gets the
-            // existence-hiding 404 above.
-            if repo.visibility.allows_authenticated_read() {
-                return Ok(());
-            }
-            // Per-repo authorization: admins bypass; everyone else needs a
-            // grant on this repo (or a global assignment) that carries `read`.
-            if a.is_admin
-                || repo_service
-                    .user_can_access_repo(
-                        repo.id,
-                        a.user_id,
-                        // CONTENT (#3331). Every production caller of
-                        // `require_visible` is a read of the repository's
-                        // contents, metadata or configuration — see the
-                        // classification in this function's doc comment — so
-                        // the action is fixed here rather than threaded through
-                        // 23 call sites that would all pass the same value. A
-                        // caller that wants to MUTATE uses
-                        // `require_repo_write_access` + `require_repo_action`
-                        // instead; that split is what keeps this one constant.
-                        crate::services::repository_service::RepoAccess::READ,
-                    )
-                    .await?
+    let caller = auth.as_ref().map(|a| ReadCaller {
+        reads,
+        in_scope: a.can_access_repo(repo.id),
+        is_admin: a.is_admin,
+    });
+    match (read_baseline(caller, repo.visibility), auth) {
+        (ReadBaseline::Allow, _) => Ok(()),
+        (ReadBaseline::Hidden, _) | (ReadBaseline::IfGranted, None) => Err(not_found()),
+        // Per-repo authorization: a grant on this repo (or a global
+        // assignment) that carries `read`.
+        (ReadBaseline::IfGranted, Some(a)) => {
+            if repo_service
+                .user_can_access_repo(
+                    repo.id,
+                    a.user_id,
+                    // CONTENT (#3331). Every production caller of
+                    // `require_visible` is a read of the repository's
+                    // contents, metadata or configuration (see the
+                    // classification in this function's doc comment), so the
+                    // action is fixed here rather than threaded through 23
+                    // call sites that would all pass the same value. A caller
+                    // that wants to MUTATE uses `require_repo_write_access` +
+                    // `require_repo_action` instead; that split is what keeps
+                    // this one constant.
+                    crate::services::repository_service::RepoAccess::READ,
+                )
+                .await?
             {
                 Ok(())
             } else {
@@ -634,7 +774,7 @@ pub(crate) async fn require_visible(
         // or nonexistent one; a lookup error fails CLOSED (denied, not
         // served), matching the anonymous arms in the native-format
         // middleware and the OCI read resolver.
-        None => {
+        (ReadBaseline::IfAnonymousRule, _) => {
             let granted = repo_service
                 .anonymous_can_read_repo(repo.id)
                 .await
@@ -671,6 +811,28 @@ pub(crate) async fn require_repo_id_visible(
         Err(e) => return Err(e),
     };
     match require_visible(&repo, &Some(auth.clone()), &repo_service).await {
+        Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
+        other => other,
+    }
+}
+
+/// [`require_repo_id_visible`] for a read of repository CONFIGURATION by id
+/// (curation rules, promotion rules, signing configuration): decided by
+/// [`require_config_visible`], so a repositories scope reaches it as well as
+/// `read:artifacts` (GHSA-cq62-w9h8-9q63).
+pub(crate) async fn require_repo_id_config_visible(
+    db: &sqlx::PgPool,
+    auth: &AuthExtension,
+    repo_id: Uuid,
+    not_found_msg: &str,
+) -> Result<()> {
+    let repo_service = RepositoryService::new(db.clone());
+    let repo = match repo_service.get_by_id(repo_id).await {
+        Ok(r) => r,
+        Err(AppError::NotFound(_)) => return Err(AppError::NotFound(not_found_msg.to_string())),
+        Err(e) => return Err(e),
+    };
+    match require_config_visible(&repo, &Some(auth.clone()), &repo_service).await {
         Err(AppError::NotFound(_)) => Err(AppError::NotFound(not_found_msg.to_string())),
         other => other,
     }
@@ -1268,6 +1430,19 @@ pub struct CreateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
+    /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
+    /// variant is cached on its own, so name only parameters with a small
+    /// fixed set of values. Off by default (no query is forwarded); an empty
+    /// list turns it off again. Matching is exact and case-sensitive. Names
+    /// are 1 to 64 characters of `[A-Za-z0-9._-]`, at most 16; credentials
+    /// and the route's own parameters (`ticket`, `version`, `token`,
+    /// `access_token`, `api_key`, `apikey`, `key`, `auth`, `password`, `sig`,
+    /// `signature`, `sv`, `se`, `sp`, `X-Amz-*`, `X-Goog-*`) are refused.
+    /// Stored in `repository_config` under `generic_forwarded_query_params`.
+    /// Refused (400) on any other repository.
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Remote repositories only: the upstream mode the repository is born
     /// with (#5402), `online` (the default) or `cache_only`. The same value
     /// `PUT /api/v1/repositories/{key}/upstream-mode` sets, stored before any
@@ -1557,6 +1732,19 @@ pub struct UpdateRepositoryRequest {
     /// this Remote. Stored in `repository_config` under
     /// `composer_upstream_search`. Refused (400) on any other repository.
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream on a download, e.g. `["mode", "include"]` so
+    /// `dl/?mode=json` reaches `https://go.dev/dl/?mode=json`. Each forwarded
+    /// variant is cached on its own, so name only parameters with a small
+    /// fixed set of values. Off by default (no query is forwarded); an empty
+    /// list turns it off again. Matching is exact and case-sensitive. Names
+    /// are 1 to 64 characters of `[A-Za-z0-9._-]`, at most 16; credentials
+    /// and the route's own parameters (`ticket`, `version`, `token`,
+    /// `access_token`, `api_key`, `apikey`, `key`, `auth`, `password`, `sig`,
+    /// `signature`, `sv`, `se`, `sp`, `X-Amz-*`, `X-Goog-*`) are refused.
+    /// Stored in `repository_config` under `generic_forwarded_query_params`.
+    /// Refused (400) on any other repository.
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Assign this repository to a project (#2472), or take it out of one
     /// (#4026). Three-way semantics via `Option<Option<Uuid>>`: omit the field
     /// to leave the assignment unchanged; send `null` to clear it; send a
@@ -1824,6 +2012,13 @@ pub struct RepositoryResponse {
     /// repository.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub composer_upstream_search: Option<bool>,
+    /// Generic Remote repositories only (#6563): the query parameter names
+    /// forwarded to the upstream; see
+    /// `UpdateRepositoryRequest.generic_forwarded_query_params`. Always present
+    /// on a Generic Remote (empty when never set), omitted on every other
+    /// repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generic_forwarded_query_params: Option<Vec<String>>,
     /// Custom User-Agent used for outbound HTTP requests to the upstream,
     /// read back from `repository_config`. `None` when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2357,6 +2552,7 @@ fn repo_to_response(
         virtual_metadata_partial: None,
         virtual_member_fallback: None,
         composer_upstream_search: None,
+        generic_forwarded_query_params: None,
         custom_user_agent: None,
         apt_origin: None,
         apt_label: None,
@@ -2391,7 +2587,14 @@ async fn with_quarantine_settings(
     repo_id: Uuid,
     mut response: RepositoryResponse,
 ) -> RepositoryResponse {
-    let (enabled, duration) = quarantine_service::repo_settings(db, repo_id).await;
+    let (enabled, duration) = quarantine_service::repo_settings(db, repo_id)
+        .await
+        .unwrap_or_else(|e| {
+            // Display only: the hold decisions read the settings through
+            // `resolve_config`, which holds on a failed read.
+            tracing::warn!(%repo_id, error = %e, "quarantine settings could not be read");
+            (None, None)
+        });
     // #3647 / #3912: a row written before the enable-time gate existed is dead
     // state on a virtual repository (the only type still unsupported — the
     // policy belongs on its member remotes). The stored value is left exactly
@@ -2440,6 +2643,11 @@ async fn with_virtual_settings(
                 .await
                 .contains(&repo_id),
         );
+    }
+    // #6563: a Generic Remote's forwarded query parameters.
+    if super::generic_query_forwarding::applies_to(&response.repo_type, &response.format) {
+        response.generic_forwarded_query_params =
+            Some(super::generic_query_forwarding::load(db, repo_id).await);
     }
     response
 }
@@ -3062,7 +3270,7 @@ pub async fn get_cache_ttl(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     // Read from repository_config table
     let result: Option<(String,)> = sqlx::query_as(
@@ -3221,7 +3429,7 @@ pub async fn get_on_upstream_not_found(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     // Read from repository_config table
     let result: Option<(String,)> = sqlx::query_as(
@@ -3391,7 +3599,7 @@ pub async fn get_upstream_limits(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
     let limits = upstream_limits::load_limits(&state.db, repo.id).await?;
     let bytes_today = upstream_limits::usage_today(&state.db, repo.id).await?;
     Ok(Json(UpstreamLimitsResponse::new(key, limits, bytes_today)))
@@ -3521,7 +3729,7 @@ pub async fn get_upstream_mode(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
     let mode = upstream_mode::stored_upstream_mode(&state.db, repo.id).await?;
     Ok(Json(UpstreamModeResponse::new(key, mode)))
 }
@@ -3665,7 +3873,7 @@ pub async fn get_stale_if_error_grace(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     let result: Option<(String,)> = sqlx::query_as(
         r#"
@@ -4431,7 +4639,7 @@ pub async fn list_pypi_tracks(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     let rows: Vec<(String, String)> = sqlx::query_as(
         "SELECT normalized_name, tracks_url FROM pypi_project_tracks \
@@ -4874,20 +5082,29 @@ pub async fn list_repositories(
         std::collections::HashMap::new();
     // #6332: the Composer Remotes that forward search upstream.
     let mut upstream_search: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    // #6563: the Generic Remotes' forwarded query parameters.
+    let mut forwarded_query_params: std::collections::HashMap<Uuid, Vec<String>> =
+        std::collections::HashMap::new();
     if !repo_ids.is_empty() {
         for (id, key, value) in sqlx::query_as::<_, (Uuid, String, Option<String>)>(
             "SELECT repository_id, key, value FROM repository_config \
-             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4)",
+             WHERE repository_id = ANY($1) AND key IN ($2, $3, $4, $5)",
         )
         .bind(&repo_ids)
         .bind(proxy_helpers::VIRTUAL_METADATA_PARTIAL_CONFIG_KEY)
         .bind(proxy_helpers::VIRTUAL_MEMBER_FALLBACK_CONFIG_KEY)
         .bind(super::composer_upstream_search::CONFIG_KEY)
+        .bind(super::generic_query_forwarding::CONFIG_KEY)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Database(e.to_string()))?
         {
-            if key == super::composer_upstream_search::CONFIG_KEY {
+            if key == super::generic_query_forwarding::CONFIG_KEY {
+                forwarded_query_params.insert(
+                    id,
+                    super::generic_query_forwarding::from_stored(value.as_deref()),
+                );
+            } else if key == super::composer_upstream_search::CONFIG_KEY {
                 if super::composer_upstream_search::opted_in(value.as_deref()) {
                     upstream_search.insert(id);
                 }
@@ -4931,6 +5148,10 @@ pub async fn list_repositories(
             }
             if super::composer_upstream_search::applies_to(&resp.repo_type, &resp.format) {
                 resp.composer_upstream_search = Some(upstream_search.contains(&resp.id));
+            }
+            if super::generic_query_forwarding::applies_to(&resp.repo_type, &resp.format) {
+                resp.generic_forwarded_query_params =
+                    Some(forwarded_query_params.remove(&resp.id).unwrap_or_default());
             }
             resp
         })
@@ -5724,7 +5945,7 @@ pub async fn get_repository(
 ) -> Result<Json<RepositoryResponse>> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
     // #2785: virtual repos report the union of their members' contents, not
     // their own (empty) rows, so the displayed total matches the child repos.
     // #3081: that union is scoped to the members THIS caller may see, so the
@@ -5970,7 +6191,7 @@ pub async fn get_repository_storage(
 ) -> Result<Json<RepositoryStorageStatsResponse>> {
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     let row = sqlx::query!(
         r#"
@@ -6346,13 +6567,14 @@ pub async fn get_repository_storage_tree(
 /// `quarantine_enabled: true` had no upload hold until a `PATCH`. Both
 /// handlers now validate and persist them through this one type, so the two
 /// paths cannot drift apart again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SharedRepoConfigSettings {
     quarantine_enabled: Option<bool>,
     quarantine_duration_minutes: Option<i64>,
     virtual_metadata_partial: Option<bool>,
     virtual_member_fallback: Option<proxy_helpers::VirtualMemberFallback>,
     composer_upstream_search: Option<bool>,
+    generic_forwarded_query_params: Option<Vec<String>>,
 }
 
 impl SharedRepoConfigSettings {
@@ -6370,6 +6592,15 @@ impl SharedRepoConfigSettings {
                 "composer_upstream_search is only valid for Composer remote repositories"
                     .to_string(),
             ));
+        }
+        if let Some(names) = &self.generic_forwarded_query_params {
+            if *repo_type != RepositoryType::Remote || *format != RepositoryFormat::Generic {
+                return Err(AppError::Validation(
+                    "generic_forwarded_query_params is only valid for Generic remote repositories"
+                        .to_string(),
+                ));
+            }
+            super::generic_query_forwarding::normalize(names)?;
         }
         Ok(())
     }
@@ -6419,6 +6650,16 @@ impl SharedRepoConfigSettings {
             )
             .await?;
         }
+        if let Some(names) = &self.generic_forwarded_query_params {
+            let names = super::generic_query_forwarding::normalize(names)?;
+            upsert_repo_config(
+                db,
+                repo_id,
+                super::generic_query_forwarding::CONFIG_KEY,
+                &super::generic_query_forwarding::to_stored(&names),
+            )
+            .await?;
+        }
         if let Some(fallback) = self.virtual_member_fallback {
             upsert_repo_config(
                 db,
@@ -6454,6 +6695,7 @@ impl From<&UpdateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
 }
@@ -6466,6 +6708,7 @@ impl From<&CreateRepositoryRequest> for SharedRepoConfigSettings {
             virtual_metadata_partial: payload.virtual_metadata_partial,
             virtual_member_fallback: payload.virtual_member_fallback,
             composer_upstream_search: payload.composer_upstream_search,
+            generic_forwarded_query_params: payload.generic_forwarded_query_params.clone(),
         }
     }
 }
@@ -14615,6 +14858,23 @@ pub async fn download_artifact(
                 }
                 let (fetch_path, cache_format) =
                     generic_remote_fetch_target(&state.db, &repo, &path).await?;
+                // #6563: a Generic Remote forwards the query parameters an
+                // administrator allow-listed for it (none by default); the
+                // forwarded query is part of the fetch path and cache key. A
+                // request without a query forwards nothing, so it skips the
+                // allow-list read.
+                let query = request.uri().query().filter(|q| !q.is_empty());
+                let fetch_path = match query {
+                    Some(query) if repo.format == RepositoryFormat::Generic => {
+                        let allow = super::generic_query_forwarding::load(&state.db, repo.id).await;
+                        super::generic_query_forwarding::fetch_path_with_query(
+                            fetch_path,
+                            Some(query),
+                            &allow,
+                        )?
+                    }
+                    _ => fetch_path,
+                };
 
                 match proxy_helpers::proxy_fetch_streaming_with_format(
                     proxy,
@@ -15040,12 +15300,12 @@ pub async fn delete_artifact(
         .finish_delete(&artifact, !is_replication, Some(&auth))
         .await;
 
-    // Deleting a Maven artifact changes the version set for its GAV. Drop both
-    // the in-memory generation cache AND the *stored* verbatim maven-metadata.xml
-    // that `mvn deploy` uploaded — the download path serves that stored document
-    // in preference to dynamic generation, so leaving it in place keeps
-    // advertising the just-removed version (#2845). Clearing it lets the next GET
-    // regenerate the version list from the live (non-deleted) artifact rows.
+    // Deleting a Maven artifact changes the version set for its GAV. Remove the
+    // *stored* verbatim maven-metadata.xml that `mvn deploy` uploaded (the
+    // download path serves it in preference to dynamic generation, so leaving
+    // it in place keeps advertising the just-removed version, #2845), then drop
+    // the in-memory caches on every replica (#6606), so the next GET
+    // regenerates the version list from the live (non-deleted) artifact rows.
     // A Gradle repository is served by the same handler and stores the same
     // documents (#6333).
     if matches!(
@@ -15060,6 +15320,14 @@ pub async fn delete_artifact(
                 &repo.storage_location(),
                 &coords.group_id,
                 &coords.artifact_id,
+            )
+            .await;
+            // Then drop the caches, the Virtual merges included, here and on
+            // every other replica (#6606).
+            crate::api::handlers::maven::invalidate_maven_caches_after_delete(
+                &state.db,
+                repo.id,
+                &[(coords.group_id.clone(), coords.artifact_id.clone())],
             )
             .await;
         }
@@ -15243,7 +15511,7 @@ pub(crate) async fn visible_virtual_members(
     //    `require_visible` short-circuits `Ok` on a public repository, which
     //    would otherwise let a repo-scoped token reach a public virtual
     //    outside its allowed set.
-    require_visible(&repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &service).await?;
     require_repo_access(auth, repo.id)?;
 
     if repo.repo_type != RepositoryType::Virtual {
@@ -15290,7 +15558,9 @@ pub(crate) async fn visible_virtual_members(
     // are `require_visible` exactly. Using `visibility_for_auth` here instead
     // got both halves wrong for a repo-scoped token -- see
     // `member_grant_visibility`.
-    let visibility = member_grant_visibility(Some(auth));
+    // GHSA-cq62-w9h8-9q63: membership is configuration, so the config form,
+    // which a repositories scope reaches.
+    let visibility = member_config_grant_visibility(Some(auth));
     let member_ids: Vec<Uuid> = members.iter().map(|row| row.member_repo_id).collect();
     let granted: std::collections::HashSet<Uuid> = service
         .filter_visible_repo_ids(&member_ids, &visibility)
@@ -15354,7 +15624,7 @@ pub async fn add_virtual_member(
 
     let virtual_repo = service.get_by_key(&key).await?;
     // #5458: hide the parent from a caller who cannot read it.
-    require_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
     let member_repo = service.get_by_key(&payload.member_key).await?;
     authorize_virtual_member_mutation(
         &state.db,
@@ -15437,7 +15707,7 @@ pub async fn remove_virtual_member(
     let virtual_repo = service.get_by_key(&key).await?;
     // #5458: a caller who cannot read the parent gets the unknown-key 404
     // first; the 400 below would otherwise confirm that the key exists.
-    require_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
     // Validate repo type BEFORE any access check so a caller without rights
     // on a non-virtual repo gets 400 (validation), not 403 (authz). The 403
     // path would otherwise act as an enumeration oracle: it tells an
@@ -15532,7 +15802,7 @@ pub async fn update_virtual_members(
     let virtual_repo = service.get_by_key(&key).await?;
     // #5458: a caller who cannot read the parent gets the unknown-key 404
     // first; the 400 below would otherwise confirm that the key exists.
-    require_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
+    require_config_visible(&virtual_repo, &Some(auth.clone()), &service).await?;
     // Validate repo type BEFORE any access check so a caller without rights
     // on a non-virtual repo gets 400 (validation), not 403 (authz). Avoids
     // the same enumeration oracle remove_virtual_member guards against.
@@ -15683,8 +15953,9 @@ async fn load_remote_repo(
     let repo = service.get_by_key(key).await?;
     // #5458: a caller who cannot read the repository gets the unknown-key 404
     // before the token-scope 403 or the wrong-type 400, either of which would
-    // confirm that the key exists.
-    require_visible(&repo, &Some(auth.clone()), &service).await?;
+    // confirm that the key exists. Every caller demands a repositories scope,
+    // which is what lets it see the repository (GHSA-cq62-w9h8-9q63).
+    require_config_visible(&repo, &Some(auth.clone()), &service).await?;
     require_repo_access(auth, repo.id)?;
     if repo.repo_type != RepositoryType::Remote {
         return Err(AppError::Validation(
@@ -16261,7 +16532,7 @@ pub async fn get_routing_rules(
     let service = RepositoryService::new(state.db.clone());
     let repo = service.get_by_key(&key).await?;
     // #4815: a repository the caller may not read answers like a missing key.
-    require_visible(&repo, &auth, &service).await?;
+    require_config_visible(&repo, &auth, &service).await?;
 
     let result: Option<(String,)> = sqlx::query_as(
         r#"
@@ -16669,7 +16940,7 @@ async fn conda_allowlist_repo(
     let repo = repo_service.get_by_key(key).await?;
     // #5458: a caller who cannot read the repository gets the unknown-key 404
     // before the token-scope 403 or the wrong-type 400.
-    require_visible(&repo, &Some(auth.clone()), &repo_service).await?;
+    require_config_visible(&repo, &Some(auth.clone()), &repo_service).await?;
     require_repo_access(&auth, repo.id)?;
     if repo.repo_type != RepositoryType::Virtual
         || !matches!(
@@ -20987,6 +21258,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -21053,6 +21325,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -22506,6 +22779,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
@@ -27468,6 +27742,56 @@ mod tests {
         tdh::cleanup(&pool, other_id, dev_id).await;
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    /// DB-backed (#3901): `require_repo_admin` checks the token's repository
+    /// scope before its admin arm and before the role lookup. An admin token
+    /// restricted to one repository, and a `repository-owner` member's token
+    /// restricted to another, are refused outside their scope;
+    /// `get_npm_scope_policy` relied on this helper alone.
+    #[tokio::test]
+    async fn require_repo_admin_confined_to_token_scope_db() {
+        use crate::api::handlers::test_db_helpers as tdh;
+        use crate::models::access_scope::AccessScope;
+        let Some(pool) = tdh::try_pool().await else {
+            return;
+        };
+        let (owner_id, owner_name) = tdh::create_user(&pool).await;
+        let (admin_id, admin_name) = tdh::create_user(&pool).await;
+        let (repo_id, _key, dir) = tdh::create_repo(&pool, "local", "generic").await;
+        let (other_id, _other_key, other_dir) = tdh::create_repo(&pool, "local", "generic").await;
+        tdh::grant_repo_role(&pool, repo_id, owner_id, "repository-owner").await;
+        let state = tdh::build_state(pool.clone(), dir.to_string_lossy().as_ref());
+        let perms = &state.permission_service;
+        let scoped = |mut a: AuthExtension, ids: Vec<Uuid>| {
+            a.is_api_token = true;
+            a.allowed_repo_ids = AccessScope::Restricted(ids);
+            a
+        };
+        let mut admin = tdh::admin_auth(admin_id, &admin_name);
+        admin.scopes = Some(vec!["admin".to_string()]);
+        let scoped_admin = scoped(admin, vec![other_id]);
+        let scoped_owner = scoped(tdh::make_auth(owner_id, &owner_name), vec![other_id]);
+
+        let admin_out = require_repo_admin(&scoped_admin, repo_id, perms).await;
+        let admin_in = require_repo_admin(&scoped_admin, other_id, perms).await;
+        let owner_out = require_repo_admin(&scoped_owner, repo_id, perms).await;
+
+        tdh::cleanup(&pool, repo_id, owner_id).await;
+        tdh::cleanup(&pool, other_id, admin_id).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
+
+        let forbidden = |r: &Result<()>| matches!(r, Err(AppError::Authorization(_)));
+        assert!(
+            forbidden(&admin_out),
+            "scoped admin outside scope: {admin_out:?}"
+        );
+        assert!(admin_in.is_ok(), "scoped admin inside scope: {admin_in:?}");
+        assert!(
+            forbidden(&owner_out),
+            "owner token outside scope: {owner_out:?}"
+        );
     }
 
     /// DB-backed (#5253): `mcp_caller_is_repo_admin` on an MCP repository is
@@ -33593,6 +33917,214 @@ mod tests {
         fx.teardown().await;
     }
 
+    /// Every file and directory name under `dir`, recursively.
+    fn names_under_6563(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.path().is_dir() {
+                names_under_6563(&entry.path(), out);
+            }
+        }
+    }
+
+    /// A Generic Remote whose upstream answers `dl/` with HTML and
+    /// `dl/?mode=json` with JSON, and fails any request carrying a parameter
+    /// that must never be forwarded. Returns the router and the server (kept
+    /// alive for its expectations).
+    async fn generic_remote_query_fixture_6563(
+        fx: &tdh::Fixture,
+        allow: Option<&str>,
+        expect_json: u64,
+        expect_html: u64,
+    ) -> (axum::Router, wiremock::MockServer) {
+        use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+        let server = wiremock::MockServer::start().await;
+        for never in ["ticket", "version", "n", "t"] {
+            wiremock::Mock::given(method("GET"))
+                .and(wiremock::matchers::query_param_contains(never, ""))
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .expect(0)
+                .named(format!("{never} must never be forwarded"))
+                .mount(&server)
+                .await;
+        }
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl/"))
+            .and(query_param("mode", "json"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(b"[{\"version\":\"go1.23.3\"}]".as_ref())
+                    .insert_header("content-type", "application/json"),
+            )
+            .expect(expect_json)
+            .named("json variant")
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/dl/"))
+            .and(query_param_is_missing("mode"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(b"<html>downloads</html>".as_ref())
+                    .insert_header("content-type", "text/html"),
+            )
+            .expect(expect_html)
+            .named("html variant")
+            .mount(&server)
+            .await;
+
+        point_repo_at_upstream(&fx.pool, fx.repo_id, &server.uri()).await;
+        if let Some(allow) = allow {
+            upsert_repo_config(
+                &fx.pool,
+                fx.repo_id,
+                super::super::generic_query_forwarding::CONFIG_KEY,
+                allow,
+            )
+            .await
+            .expect("store the allow-list");
+        }
+        let proxy =
+            tdh::build_proxy_service_with_fs(fx.pool.clone(), fx.storage_dir.to_str().unwrap());
+        let state =
+            tdh::build_state_with_proxy(fx.pool.clone(), fx.storage_dir.to_str().unwrap(), proxy);
+        (tdh::router_anon(download_router(), state), server)
+    }
+
+    const HTML_6563: &str = "<html>downloads</html>";
+    const JSON_6563: &str = "[{\"version\":\"go1.23.3\"}]";
+
+    async fn get_body_6563(router: &axum::Router, uri: String) -> String {
+        let (status, body) = tdh::send(router.clone(), tdh::get(uri.clone())).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{uri}");
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    /// #6563: with `mode` and `include` allow-listed, `dl/?mode=json` is
+    /// fetched with its query and cached apart from `dl/`, whichever is warmed
+    /// first. Parameters that are not allow-listed (`n`, `t`) and those never
+    /// forwarded (`ticket`, `version`) are dropped: they reach neither the
+    /// upstream nor the cache key, so a ticketed download is a cache hit.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_forwards_allow_listed_query_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) =
+            generic_remote_query_fixture_6563(&fx, Some("include,mode"), 1, 1).await;
+        let key = &fx.repo_key;
+
+        for (uri, want) in [
+            (format!("/{key}/download/dl/"), HTML_6563),
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
+            (
+                format!("/{key}/download/dl/?t=1&mode=json&ticket=abc&version=3"),
+                JSON_6563,
+            ),
+            (format!("/{key}/download/dl/?ticket=xyz"), HTML_6563),
+            (format!("/{key}/download/dl/?n=2"), HTML_6563),
+        ] {
+            assert_eq!(get_body_6563(&router, uri.clone()).await, want, "{uri}");
+        }
+
+        server.verify().await;
+        let mut names = Vec::new();
+        names_under_6563(&fx.storage_dir, &mut names);
+        assert!(
+            names.iter().any(|n| n == "?mode=json"),
+            "the JSON variant is its own cache entry: {names:?}"
+        );
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("ticket") || n.contains("n=") || n.contains("t=")),
+            "no dropped parameter may reach the cache key: {names:?}"
+        );
+        let leaked: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM proxy_cache_artifacts \
+             WHERE repository_id = $1 AND path LIKE '%ticket%'",
+        )
+        .bind(fx.repo_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+        assert_eq!(leaked, 0, "a ticket must never be part of a cached path");
+        fx.teardown().await;
+    }
+
+    /// #6563: the reverse warm order. With the JSON variant cached first, the
+    /// bare path is still fetched on its own and serves the HTML, and each
+    /// variant is answered from its own cache entry afterwards.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_query_variant_warmed_first_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) = generic_remote_query_fixture_6563(&fx, Some("mode"), 1, 1).await;
+        let key = &fx.repo_key;
+        for (uri, want) in [
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
+            (format!("/{key}/download/dl/"), HTML_6563),
+            (format!("/{key}/download/dl/?mode=json"), JSON_6563),
+            (format!("/{key}/download/dl/"), HTML_6563),
+        ] {
+            assert_eq!(get_body_6563(&router, uri.clone()).await, want, "{uri}");
+        }
+        server.verify().await;
+        fx.teardown().await;
+    }
+
+    /// #6563: forwarding is opt-in. A Generic Remote without an allow-list
+    /// forwards no query, exactly as before: every variant is the bare path's
+    /// one upstream fetch and one cache entry.
+    #[tokio::test]
+    async fn test_download_artifact_generic_remote_forwards_no_query_by_default_6563() {
+        let Some(fx) = tdh::Fixture::setup("remote", "generic").await else {
+            return;
+        };
+        let (router, server) = generic_remote_query_fixture_6563(&fx, None, 0, 1).await;
+        let key = &fx.repo_key;
+        for uri in [
+            format!("/{key}/download/dl/?mode=json"),
+            format!("/{key}/download/dl/"),
+            format!("/{key}/download/dl/?ticket=abc"),
+        ] {
+            assert_eq!(
+                get_body_6563(&router, uri.clone()).await,
+                HTML_6563,
+                "{uri}"
+            );
+        }
+        server.verify().await;
+        fx.teardown().await;
+    }
+
+    /// #6563: the setting is accepted on a Generic Remote only, and its names
+    /// are validated before anything is stored.
+    #[test]
+    fn generic_forwarded_query_params_validation_6563() {
+        let settings = |names: &[&str]| SharedRepoConfigSettings {
+            generic_forwarded_query_params: Some(names.iter().map(|s| s.to_string()).collect()),
+            ..Default::default()
+        };
+        let ok = settings(&["mode", "include"]);
+        assert!(ok
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_ok());
+        assert!(ok
+            .validate_for_format(&RepositoryType::Local, &RepositoryFormat::Generic)
+            .is_err());
+        assert!(ok
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Maven)
+            .is_err());
+        assert!(settings(&["ticket"])
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_err());
+        assert!(settings(&[])
+            .validate_for_format(&RepositoryType::Remote, &RepositoryFormat::Generic)
+            .is_ok());
+    }
+
     #[tokio::test]
     async fn test_download_artifact_remote_returns_default_content_type_when_upstream_omits_it() {
         // When upstream doesn't set Content-Type, the handler's
@@ -38903,6 +39435,7 @@ mod tests {
             virtual_metadata_partial: None,
             virtual_member_fallback: None,
             composer_upstream_search: None,
+            generic_forwarded_query_params: None,
             custom_user_agent: None,
             project_id: None,
             apt_origin: None,
